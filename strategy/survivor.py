@@ -76,7 +76,89 @@ class SurvivorStrategy:
     PS: This will only work with Zerodha broker out of the box. For Fyers, there needs to be some straight forward changes to get quotes, place orders etc.
     """
     
+    # Required configuration keys with their expected types and constraints
+    REQUIRED_CONFIG = {
+        'symbol_initials': {'type': str, 'min_length': 9},
+        'index_symbol': {'type': str, 'min_length': 1},
+        'pe_gap': {'type': (int, float), 'min_value': 1},
+        'ce_gap': {'type': (int, float), 'min_value': 1},
+        'pe_quantity': {'type': int, 'min_value': 1},
+        'ce_quantity': {'type': int, 'min_value': 1},
+        'pe_symbol_gap': {'type': int, 'min_value': 1},
+        'ce_symbol_gap': {'type': int, 'min_value': 1},
+        'min_price_to_sell': {'type': (int, float), 'min_value': 0},
+        'sell_multiplier_threshold': {'type': (int, float), 'min_value': 1},
+        'pe_reset_gap': {'type': (int, float), 'min_value': 1},
+        'ce_reset_gap': {'type': (int, float), 'min_value': 1},
+        'pe_start_point': {'type': (int, float), 'min_value': 0},
+        'ce_start_point': {'type': (int, float), 'min_value': 0},
+        'trans_type': {'type': str, 'choices': ['BUY', 'SELL']},
+        'exchange': {'type': str, 'choices': ['NFO', 'NSE']},
+        'order_type': {'type': str, 'choices': ['MARKET', 'LIMIT']},
+        'product_type': {'type': str, 'choices': ['NRML', 'MIS']},
+        'nifty_lot_size': {'type': int, 'min_value': 1},
+    }
+
+    @staticmethod
+    def _validate_config(config):
+        """
+        Validate configuration dictionary for required keys, types, and value ranges.
+
+        This runs whenever SurvivorStrategy is instantiated, regardless of whether
+        the strategy is launched from the CLI or imported as a module.
+
+        Raises:
+            ValueError: If any required key is missing, has the wrong type,
+                        or falls outside allowed ranges/choices.
+        """
+        errors = []
+
+        for key, constraints in SurvivorStrategy.REQUIRED_CONFIG.items():
+            # --- presence check ---
+            if key not in config:
+                errors.append(f"Missing required config key: '{key}'")
+                continue
+
+            value = config[key]
+
+            # --- type check ---
+            expected_type = constraints['type']
+            if not isinstance(value, expected_type):
+                errors.append(
+                    f"'{key}' must be of type {expected_type}, got {type(value).__name__} ({value!r})"
+                )
+                continue
+
+            # --- string-specific checks ---
+            if isinstance(value, str):
+                min_len = constraints.get('min_length')
+                if min_len is not None and len(value) < min_len:
+                    errors.append(
+                        f"'{key}' must be at least {min_len} characters, got {len(value)} ('{value}')"
+                    )
+                choices = constraints.get('choices')
+                if choices is not None and value not in choices:
+                    errors.append(
+                        f"'{key}' must be one of {choices}, got '{value}'"
+                    )
+
+            # --- numeric range checks ---
+            if isinstance(value, (int, float)):
+                min_val = constraints.get('min_value')
+                if min_val is not None and value < min_val:
+                    errors.append(
+                        f"'{key}' must be >= {min_val}, got {value}"
+                    )
+
+        if errors:
+            raise ValueError(
+                "Configuration validation failed:\n  - " + "\n  - ".join(errors)
+            )
+
     def __init__(self, broker, config, order_manager):
+        # Validate config before using it
+        self._validate_config(config)
+
         # Assign config values as instance variables with 'strat_var_' prefix
         for k, v in config.items():
             setattr(self, f'strat_var_{k}', v)
@@ -789,6 +871,11 @@ PARAMETER GROUPS:
                              'position sizes during large market moves. E.g., if threshold '
                              'is 3 and calculated multiplier is 4, trade will be blocked.')
         
+        parser.add_argument('--nifty-lot-size', type=int,
+                        help='NIFTY lot size used for strike adjustment when option premium '
+                             'is below threshold. Must match the current NIFTY lot size on '
+                             'the exchange.')
+        
         # =======================================================================
         # UTILITY OPTIONS
         # =======================================================================
@@ -837,6 +924,9 @@ PARAMETER GROUPS:
             ],
             "Risk Management": [
                 'min_price_to_sell', 'sell_multiplier_threshold'
+            ],
+            "Lot Size": [
+                'nifty_lot_size'
             ]
         }
         
@@ -900,7 +990,8 @@ PARAMETER GROUPS:
         'ce_start_point': 'ce_start_point',
         'trans_type': 'trans_type',
         'min_price_to_sell': 'min_price_to_sell',
-        'sell_multiplier_threshold': 'sell_multiplier_threshold'
+        'sell_multiplier_threshold': 'sell_multiplier_threshold',
+        'nifty_lot_size': 'nifty_lot_size'
     }
 
     # Apply command line overrides to configuration
@@ -925,12 +1016,48 @@ PARAMETER GROUPS:
     # Validate that user has updated default configuration values
     def validate_configuration(config):
         """
-        Validate that user has updated at least some default configuration values
-        Returns True if config is valid, False otherwise
+        Validate that user has updated default configuration values before production use.
+
+        Two-tier check:
+        1. **Critical defaults** (e.g. ``symbol_initials``) are hard-blocked — the
+           strategy refuses to start if they have not been changed.
+        2. **Non-critical defaults** trigger an interactive confirmation so the user
+           can consciously accept the risk.
+
+        Returns True if config is valid, False otherwise.
         """
-        # Define default values that indicate user hasn't updated config
+
+        # --- Critical defaults: MUST be changed, no override allowed ----------
+        critical_defaults = {
+            'symbol_initials': 'NIFTY25807',
+        }
+
+        critical_unchanged = []
+        for key, default_value in critical_defaults.items():
+            if config.get(key) == default_value:
+                critical_unchanged.append(key)
+
+        if critical_unchanged:
+            print("\n" + "="*80)
+            print("CONFIGURATION VALIDATION FAILED")
+            print("="*80)
+            print("The following CRITICAL parameters are still at their placeholder defaults")
+            print("and MUST be updated before the strategy can run:\n")
+            for key in critical_unchanged:
+                print(f"  * {key}: {config.get(key)!r}  (placeholder default)")
+            print()
+            print("These parameters directly determine which contracts are traded.")
+            print("Running with placeholder values would trade the WRONG option series")
+            print("and could cause significant financial losses.\n")
+            print("How to fix:")
+            print("  1. Edit strategy/configs/survivor.yml, or")
+            print("  2. Pass the value on the command line, e.g.:")
+            print("       python survivor.py --symbol-initials NIFTY25JAN30")
+            print("="*80)
+            return False
+
+        # --- Non-critical defaults: warn + interactive confirmation ------------
         default_values = {
-            'symbol_initials': 'NIFTY25807',  
             'pe_gap': 20,
             'ce_gap': 20,
             'pe_quantity': 75,
@@ -942,10 +1069,10 @@ PARAMETER GROUPS:
             'ce_reset_gap': 30,
             'pe_start_point': 0,
             'ce_start_point': 0,
-            'sell_multiplier_threshold': 5
+            'sell_multiplier_threshold': 5,
+            'nifty_lot_size': 25,
         }
-        
-        # Check which values are still at defaults
+
         unchanged_values = []
         changed_values = []
         for key, default_value in default_values.items():
@@ -953,20 +1080,20 @@ PARAMETER GROUPS:
                 unchanged_values.append(key)
             else:
                 changed_values.append(key)
-        
-        # If ALL values are still at defaults, show error and exit
+
+        # If ALL non-critical values are still at defaults, show error and exit
         if len(changed_values) == 0:
             print("\n" + "="*80)
-            print("❌ CONFIGURATION VALIDATION FAILED")
+            print("CONFIGURATION VALIDATION FAILED")
             print("="*80)
             print("ALL configuration values are still at their defaults!")
             print("You must update at least some parameters before running the strategy.")
             print()
             print("CRITICAL PARAMETERS TO UPDATE:")
-            print("• symbol_initials: Must match current option series (e.g., NIFTY25JAN30)")
-            print("• pe_gap/ce_gap: Price movement thresholds for your strategy")
-            print("• pe_quantity/ce_quantity: Position sizes based on your capital")
-            print("• min_price_to_sell: Minimum option premium threshold")
+            print("  * pe_gap/ce_gap: Price movement thresholds for your strategy")
+            print("  * pe_quantity/ce_quantity: Position sizes based on your capital")
+            print("  * min_price_to_sell: Minimum option premium threshold")
+            print("  * nifty_lot_size: Must match current NIFTY lot size on the exchange")
             print()
             print("Example command line usage:")
             print("python survivor.py \\")
@@ -976,47 +1103,47 @@ PARAMETER GROUPS:
             print("    --min-price-to-sell 20")
             print("="*80)
             return False
-        
+
         # If SOME values are still at defaults, show warning and ask for confirmation
         if len(unchanged_values) > 0:
             print("\n" + "="*80)
-            print("⚠️  CONFIGURATION WARNING")
+            print("CONFIGURATION WARNING")
             print("="*80)
             print("Some configuration values are still at their defaults:")
             print()
-            
+
             for value in unchanged_values:
-                print(f"  ⚠️  {value}: {config.get(value)} (default)")
-            
+                print(f"  WARNING  {value}: {config.get(value)} (default)")
+
             if len(changed_values) > 0:
                 print("\nUpdated values:")
                 for value in changed_values:
-                    print(f"  ✅ {value}: {config.get(value)} (updated)")
-            
+                    print(f"  OK  {value}: {config.get(value)} (updated)")
+
             print("\n" + "="*80)
-            print("⚠️  WARNING: Running with default values may result in:")
-            print("   • Trading wrong option series")
-            print("   • Incorrect position sizes")
-            print("   • Poor risk management")
-            print("   • Potential losses")
+            print("WARNING: Running with default values may result in:")
+            print("   * Trading wrong option series")
+            print("   * Incorrect position sizes")
+            print("   * Poor risk management")
+            print("   * Potential losses")
             print("="*80)
-            
+
             # Ask for user confirmation
             while True:
                 response = input("\nDo you want to proceed with this configuration? (yes/no): ").lower().strip()
                 if response in ['yes', 'y']:
-                    print("\n✅ Proceeding with current configuration...")
+                    print("\nProceeding with current configuration...")
                     return True
                 elif response in ['no', 'n']:
-                    print("\n❌ Strategy execution cancelled by user.")
+                    print("\nStrategy execution cancelled by user.")
                     print("Please update your configuration and try again.")
                     return False
                 else:
                     print("Please enter 'yes' or 'no'.")
-        
+
         # If all values have been updated, proceed without confirmation
         print("\n" + "="*80)
-        print("✅ CONFIGURATION VALIDATION PASSED")
+        print("CONFIGURATION VALIDATION PASSED")
         print("="*80)
         print("All critical parameters have been updated from defaults.")
         print("Proceeding with strategy execution...")
