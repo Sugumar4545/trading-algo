@@ -8,6 +8,7 @@ import hashlib, pyotp
 from dotenv import load_dotenv
 from brokers.base import BrokerBase
 from kiteconnect import KiteConnect, KiteTicker
+from kiteconnect import exceptions as kite_exceptions
 import pandas as pd
 from threading import Thread
 
@@ -36,29 +37,47 @@ class ZerodhaBroker(BrokerBase):
         password = os.getenv('BROKER_PASSWORD')
 
         if self.without_totp:
+            logger.info("Authenticating with Zerodha (manual token mode)")
             kite = KiteConnect(api_key=os.getenv('BROKER_API_KEY'))
             print(f"Please Login to Zerodha and get the request token from the URL.\n {kite.login_url()} \nThen paste the request token here:")
             request_token = input("Request Token: ")
-            resp = kite.generate_session(request_token, os.environ['BROKER_API_SECRET'])
+            try:
+                resp = kite.generate_session(request_token, os.environ['BROKER_API_SECRET'])
+            except kite_exceptions.TokenException as e:
+                logger.error(f"Session generation failed - invalid or expired request token: {e}")
+                raise
+            except kite_exceptions.NetworkException as e:
+                logger.error(f"Network error during session generation: {e}")
+                raise
+            logger.info("Zerodha authentication successful (manual token mode)")
             return kite, resp
         
 
         if not all([api_key, api_secret, broker_id, totp_secret]):
+            logger.error("Missing one or more required environment variables for Zerodha TOTP authentication")
             raise Exception("Missing one or more required environment variables.")
 
         session = requests.Session()
 
         # Step 1: Login 
+        logger.info(f"Zerodha TOTP login: starting login for broker_id={broker_id}")
         login_url = "https://kite.zerodha.com/api/login"
         login_payload = {
             "user_id": broker_id,
             "password": password,
         }
-        login_resp = session.post(login_url, data=login_payload)
+        try:
+            login_resp = session.post(login_url, data=login_payload)
+            login_resp.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Zerodha login request failed: {e}")
+            raise Exception(f"Login request failed: {e}")
         login_data = login_resp.json()
         if not login_data.get("data"):
+            logger.error(f"Zerodha login failed - invalid credentials or unexpected response: {login_data}")
             raise Exception(f"Login failed: {login_data}")
         request_id = login_data["data"]["request_id"]
+        logger.info("Zerodha login step 1 (password) succeeded")
 
         # Step 2: TwoFA
         twofa_url = "https://kite.zerodha.com/api/twofa"
@@ -68,30 +87,77 @@ class ZerodhaBroker(BrokerBase):
             "twofa_value": pyotp.TOTP(totp_secret).now(),
             # "twofa_type": "totp",
         }
-        twofa_resp = session.post(twofa_url, data=twofa_payload)
+        try:
+            twofa_resp = session.post(twofa_url, data=twofa_payload)
+            twofa_resp.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Zerodha 2FA request failed: {e}")
+            raise Exception(f"2FA request failed: {e}")
         twofa_data = twofa_resp.json()
         if not twofa_data.get("data"):
+            logger.error(f"Zerodha 2FA verification failed - invalid TOTP or expired request: {twofa_data}")
             raise Exception(f"2FA failed: {twofa_data}")
+        logger.info("Zerodha login step 2 (TOTP 2FA) succeeded")
 
         kite = KiteConnect(api_key=os.getenv('BROKER_API_KEY'))
         # Step 3: Get request_token from redirect
         connect_url = f"https://kite.trade/connect/login?api_key={api_key}"
-        connect_resp = session.get(connect_url, allow_redirects=True)
+        try:
+            connect_resp = session.get(connect_url, allow_redirects=True)
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Zerodha connect redirect request failed: {e}")
+            raise Exception(f"Connect redirect failed: {e}")
         if "request_token=" not in connect_resp.url:
+            logger.error(f"Failed to get request_token from redirect URL: {connect_resp.url}")
             raise Exception("Failed to get request_token from redirect URL.")
         request_token = connect_resp.url.split("request_token=")[1].split("&")[0]
 
-        resp = kite.generate_session(request_token, os.environ['BROKER_API_SECRET'])
+        try:
+            resp = kite.generate_session(request_token, os.environ['BROKER_API_SECRET'])
+        except kite_exceptions.TokenException as e:
+            logger.error(f"Zerodha session generation failed - invalid or expired request token: {e}")
+            raise
+        except kite_exceptions.NetworkException as e:
+            logger.error(f"Network error during Zerodha session generation: {e}")
+            raise
         
+        logger.info("Zerodha TOTP authentication completed successfully")
         return kite, resp
     
     def get_orders(self):
-        return self.kite.orders()
+        try:
+            orders = self.kite.orders()
+            logger.info(f"Fetched {len(orders)} orders from Zerodha")
+            return orders
+        except kite_exceptions.TokenException as e:
+            logger.error(f"Token expired or invalid while fetching orders: {e}")
+            raise
+        except kite_exceptions.NetworkException as e:
+            logger.error(f"Network error while fetching orders: {e}")
+            raise
+        except kite_exceptions.GeneralException as e:
+            logger.error(f"Zerodha API error while fetching orders: {e}")
+            raise
     
-    def get_quote(self, symbol, exchange):
-        if ":" not in symbol:   
+    def get_quote(self, symbol, exchange=None):
+        if exchange and ":" not in symbol:
             symbol = exchange + ":" + symbol
-        return self.kite.quote(symbol)
+        try:
+            quote = self.kite.quote(symbol)
+            logger.info(f"Fetched quote for {symbol}")
+            return quote
+        except kite_exceptions.TokenException as e:
+            logger.error(f"Token expired or invalid while fetching quote for {symbol}: {e}")
+            raise
+        except kite_exceptions.InputException as e:
+            logger.error(f"Invalid symbol format while fetching quote for {symbol}: {e}")
+            raise
+        except kite_exceptions.NetworkException as e:
+            logger.error(f"Network error while fetching quote for {symbol}: {e}")
+            raise
+        except kite_exceptions.GeneralException as e:
+            logger.error(f"Zerodha API error while fetching quote for {symbol}: {e}")
+            raise
     
     def place_gtt_order(self, symbol, quantity, price, transaction_type, order_type, exchange, product, tag="Unknown"):
         if order_type not in ["LIMIT", "MARKET"]:
@@ -110,9 +176,27 @@ class ZerodhaBroker(BrokerBase):
             "price": price,
             "tag": tag
         }
-        last_price = self.get_quote(symbol, exchange)[exchange + ":" + symbol]['last_price']
-        order_id = self.kite.place_gtt(trigger_type=self.kite.GTT_TYPE_SINGLE, tradingsymbol=symbol, exchange=exchange, trigger_values=[price], last_price=last_price, orders=order_obj)
-        return order_id['trigger_id']
+        logger.info(f"Placing GTT order for {symbol}: qty={quantity}, price={price}, type={transaction_type}, tag={tag}")
+        try:
+            last_price = self.get_quote(symbol, exchange)[exchange + ":" + symbol]['last_price']
+            order_id = self.kite.place_gtt(trigger_type=self.kite.GTT_TYPE_SINGLE, tradingsymbol=symbol, exchange=exchange, trigger_values=[price], last_price=last_price, orders=order_obj)
+            logger.info(f"GTT order placed successfully: trigger_id={order_id['trigger_id']}")
+            return order_id['trigger_id']
+        except kite_exceptions.InputException as e:
+            logger.error(f"Invalid input while placing GTT order for {symbol}: {e}")
+            raise
+        except kite_exceptions.OrderException as e:
+            logger.error(f"Order rejected while placing GTT order for {symbol}: {e}")
+            raise
+        except kite_exceptions.TokenException as e:
+            logger.error(f"Token expired or invalid while placing GTT order for {symbol}: {e}")
+            raise
+        except kite_exceptions.NetworkException as e:
+            logger.error(f"Network error while placing GTT order for {symbol}: {e}")
+            raise
+        except kite_exceptions.GeneralException as e:
+            logger.error(f"Zerodha API error while placing GTT order for {symbol}: {e}")
+            raise
     
     def place_order(self, symbol, quantity, price, transaction_type, order_type, variety, exchange, product, tag="Unknown"):
         if order_type == "LIMIT":
@@ -135,9 +219,9 @@ class ZerodhaBroker(BrokerBase):
             raise ValueError(f"Invalid variety: {variety}")
         
         logger.info(f"Placing order for {symbol} with quantity {quantity} at {price} with order type {order_type} and transaction type {transaction_type}, variety {variety}, exchange {exchange}, product {product}, tag {tag}")
-        order_attempt = 0
-        try:
-            while order_attempt < 5:
+        max_attempts = 5
+        for order_attempt in range(1, max_attempts + 1):
+            try:
                 order_id = self.kite.place_order(
                     variety=variety,
                     exchange=exchange,
@@ -149,20 +233,47 @@ class ZerodhaBroker(BrokerBase):
                     price=price if order_type == 'LIMIT' else None,
                     tag=tag
                 )
-                logger.info(f"Order placed: {order_id}")
+                logger.info(f"Order placed successfully: order_id={order_id}")
                 return order_id
-            logger.error(f"Order placement failed after 5 attempts")
-            return -1
-        except Exception as e:
-            logger.error(f"Order placement failed: {e}")
-            return -1
-    
-    def get_quote(self, symbol):
-        return self.kite.quote(symbol)
+            except kite_exceptions.NetworkException as e:
+                logger.warning(f"Network error on order attempt {order_attempt}/{max_attempts} for {symbol}: {e}")
+                if order_attempt == max_attempts:
+                    logger.error(f"Order placement failed after {max_attempts} attempts due to network errors for {symbol}")
+                    return -1
+            except kite_exceptions.TokenException as e:
+                logger.error(f"Token expired or invalid while placing order for {symbol}: {e}")
+                return -1
+            except kite_exceptions.OrderException as e:
+                logger.error(f"Order rejected by exchange for {symbol}: {e}")
+                return -1
+            except kite_exceptions.InputException as e:
+                logger.error(f"Invalid input parameters for order on {symbol}: {e}")
+                return -1
+            except kite_exceptions.GeneralException as e:
+                logger.error(f"Zerodha API error while placing order for {symbol}: {e}")
+                return -1
+            except Exception as e:
+                logger.error(f"Unexpected error on order attempt {order_attempt}/{max_attempts} for {symbol}: {e}")
+                if order_attempt == max_attempts:
+                    logger.error(f"Order placement failed after {max_attempts} attempts for {symbol}")
+                    return -1
+        return -1
     
 
     def get_positions(self):
-        return self.kite.positions()
+        try:
+            positions = self.kite.positions()
+            logger.info(f"Fetched positions from Zerodha: {len(positions.get('net', []))} net, {len(positions.get('day', []))} day")
+            return positions
+        except kite_exceptions.TokenException as e:
+            logger.error(f"Token expired or invalid while fetching positions: {e}")
+            raise
+        except kite_exceptions.NetworkException as e:
+            logger.error(f"Network error while fetching positions: {e}")
+            raise
+        except kite_exceptions.GeneralException as e:
+            logger.error(f"Zerodha API error while fetching positions: {e}")
+            raise
 
     def symbols_to_subscribe(self, symbols):
         self.symbols = symbols
@@ -206,7 +317,7 @@ class ZerodhaBroker(BrokerBase):
         This is the skeleton of the callback.
         The actual implementation has to be handled by the user
         """
-        logger.info("Connection closed: {code} - {reason}".format(code=code, reason=reason))
+        logger.warning("Connection closed: {code} - {reason}".format(code=code, reason=reason))
 
 
     # Callback when connection closed with error.
@@ -216,7 +327,7 @@ class ZerodhaBroker(BrokerBase):
         This is the skeleton of the callback.
         The actual implementation has to be handled by the user
         """
-        logger.info("Connection error: {code} - {reason}".format(code=code, reason=reason))
+        logger.error("Connection error: {code} - {reason}".format(code=code, reason=reason))
 
 
     # Callback when reconnect is on progress
@@ -239,8 +350,19 @@ class ZerodhaBroker(BrokerBase):
         logger.info("Reconnect failed.")
     
     def download_instruments(self):
-        instruments = self.kite.instruments()
-        self.instruments_df = pd.DataFrame(instruments)
+        try:
+            instruments = self.kite.instruments()
+            self.instruments_df = pd.DataFrame(instruments)
+            logger.info(f"Downloaded {len(instruments)} instruments from Zerodha")
+        except kite_exceptions.TokenException as e:
+            logger.error(f"Token expired or invalid while downloading instruments: {e}")
+            raise
+        except kite_exceptions.NetworkException as e:
+            logger.error(f"Network error while downloading instruments: {e}")
+            raise
+        except kite_exceptions.GeneralException as e:
+            logger.error(f"Zerodha API error while downloading instruments: {e}")
+            raise
     
     def get_instruments(self):
         return self.instruments_df
