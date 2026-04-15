@@ -76,6 +76,16 @@ default:
   ce_symbol_gap: 200
   
   # ========================================================================
+  # LOT SIZE CONFIGURATION
+  # ========================================================================
+  
+  # NIFTY lot size used for strike adjustment when option premium is below threshold
+  # This value is used to step through strikes to find one with adequate premium
+  # Must match the current NIFTY lot size on the exchange
+  # ⚠️  CHANGE THIS to match the current NIFTY lot size
+  nifty_lot_size: 25
+
+  # ========================================================================
   # RISK MANAGEMENT PARAMETERS
   # ========================================================================
   
